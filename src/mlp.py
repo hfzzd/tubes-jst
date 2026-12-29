@@ -357,6 +357,7 @@ class MLPClassifierNP:
     # ------------------------------------------------------------------
     def config_dict(self) -> dict:
         return {
+            "model_type": "mlp",
             "input_dim": self.input_dim,
             "hidden_layers": list(self.hidden_layers),
             "output_dim": self.output_dim,

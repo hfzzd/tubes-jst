@@ -12,22 +12,38 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
 from src.data import (body_frame, fitness_frame, load_preprocessor,
                       transform)
 from src.mlp import MLPClassifierNP
+from src.wide_deep import WideDeepClassifierNP
 
 ROOT = Path(__file__).resolve().parent
 
-st.set_page_config(page_title="Tugas Besar JST - MLP Fitness & Body Performance",
+st.set_page_config(page_title="Tugas Besar JST - MLP & Wide Deep",
                    page_icon="🧠", layout="wide")
 
 
 @st.cache_resource
 def load_model(key: str):
-    model = MLPClassifierNP.load(ROOT / "models" / f"{key}_mlp.npz")
+    path = ROOT / "models" / f"{key}_mlp.npz"
+    data = np.load(path, allow_pickle=False)
+    config = json.loads(str(data["config_json"]))
+    if config.get("model_type") == "wide_deep":
+        model = WideDeepClassifierNP.load(path)
+    else:
+        model = MLPClassifierNP.load(path)
+    preprocessor = load_preprocessor(ROOT / "models" / f"{key}_preprocessor.json")
+    return model, preprocessor
+
+
+@st.cache_resource
+def load_wide_deep_model(key: str):
+    path = ROOT / "models" / f"{key}_wide_deep.npz"
+    model = WideDeepClassifierNP.load(path)
     preprocessor = load_preprocessor(ROOT / "models" / f"{key}_preprocessor.json")
     return model, preprocessor
 
@@ -44,15 +60,32 @@ def model_ready(key: str) -> bool:
     return (ROOT / "models" / f"{key}_mlp.npz").exists()
 
 
-def page_fitness() -> None:
+def wide_deep_model_ready(key: str) -> bool:
+    return (ROOT / "models" / f"{key}_wide_deep.npz").exists()
+
+
+def prediction_model_ready(key: str, architecture: str) -> bool:
+    if architecture == "wide_deep":
+        return wide_deep_model_ready(key)
+    return model_ready(key)
+
+
+def load_prediction_model(key: str, architecture: str):
+    if architecture == "wide_deep":
+        return load_wide_deep_model(key)
+    return load_model(key)
+
+
+def page_fitness(architecture: str = "mlp") -> None:
+    model_name = "Wide & Deep" if architecture == "wide_deep" else "MLP"
     st.header("Prediksi Kebugaran (Fitness Classification)")
     st.write(
-        "Model MLP memprediksi apakah seseorang tergolong **fit** atau "
+        f"Model {model_name} memprediksi apakah seseorang tergolong **fit** atau "
         "**tidak fit** berdasarkan data kesehatan dan gaya hidup. "
         "Dataset latihnya bersifat sintetis, jadi hasil ini untuk "
         "keperluan pembelajaran, bukan diagnosis medis.")
-    if not model_ready("fitness"):
-        st.error("Model belum dilatih. Jalankan `python train.py` terlebih dahulu.")
+    if not prediction_model_ready("fitness", architecture):
+        st.error(f"Model {model_name} belum dilatih. Jalankan `python train.py` terlebih dahulu.")
         return
     col1, col2 = st.columns(2)
     with col1:
@@ -81,7 +114,7 @@ def page_fitness() -> None:
             "smokes": "yes" if smokes == "Ya" else "no",
             "gender": gender,
         }])
-        model, preprocessor = load_model("fitness")
+        model, preprocessor = load_prediction_model("fitness", architecture)
         proba = model.predict_proba(transform(fitness_frame(raw), preprocessor))[0]
         p_fit = float(proba[1])
         label = "FIT" if p_fit >= 0.5 else "TIDAK FIT"
@@ -91,14 +124,15 @@ def page_fitness() -> None:
                  f"Probabilitas fit: **{p_fit:.1%}**")
 
 
-def page_body() -> None:
+def page_body(architecture: str = "mlp") -> None:
+    model_name = "Wide & Deep" if architecture == "wide_deep" else "MLP"
     st.header("Prediksi Kelas Performa Tubuh (Body Performance)")
     st.write(
-        "Model MLP yang sama, diadaptasi dengan output softmax 4 kelas, "
+        f"Model {model_name} diadaptasi dengan output softmax 4 kelas, "
         "memprediksi kelas performa tubuh **A (terbaik) sampai D** "
         "berdasarkan pengukuran fisik dan hasil tes kebugaran.")
-    if not model_ready("body"):
-        st.error("Model belum dilatih. Jalankan `python train.py` terlebih dahulu.")
+    if not prediction_model_ready("body", architecture):
+        st.error(f"Model {model_name} belum dilatih. Jalankan `python train.py` terlebih dahulu.")
         return
     col1, col2 = st.columns(2)
     with col1:
@@ -123,7 +157,7 @@ def page_body() -> None:
             "gripForce": grip, "sit and bend forward_cm": bend,
             "sit-ups counts": situps, "broad jump_cm": jump,
         }])
-        model, preprocessor = load_model("body")
+        model, preprocessor = load_prediction_model("body", architecture)
         proba = model.predict_proba(transform(body_frame(raw), preprocessor))[0]
         classes = ["A", "B", "C", "D"]
         best = classes[int(proba.argmax())]
@@ -136,7 +170,26 @@ def page_body() -> None:
 
 
 def page_architecture() -> None:
-    st.header("Arsitektur dan Hasil Eksperimen")
+    prediction_tab, experiments_tab = st.tabs(
+        ["Prediksi", "Arsitektur & Hasil Eksperimen"])
+    with prediction_tab:
+        page_predictions("mlp")
+    with experiments_tab:
+        page_mlp_experiments()
+
+
+def page_predictions(architecture: str) -> None:
+    dataset = st.selectbox(
+        "Dataset prediksi", ["Fitness", "Body Performance"],
+        key=f"{architecture}_prediction_dataset")
+    if dataset == "Fitness":
+        page_fitness(architecture)
+    else:
+        page_body(architecture)
+
+
+def page_mlp_experiments() -> None:
+    st.header("Arsitektur MLP dan Hasil Eksperimen")
     summary = load_summary()
     st.markdown(
         """
@@ -155,7 +208,10 @@ def page_architecture() -> None:
     if not summary:
         st.info("Hasil eksperimen belum tersedia. Jalankan `python train.py`.")
         return
-    for key, result in summary.items():
+    for key in ("fitness", "body"):
+        if key not in summary:
+            continue
+        result = summary[key]
         st.subheader(result["label"])
         cfg = result["best_config"]
         metrics = result["test_metrics"]
@@ -189,6 +245,77 @@ def page_architecture() -> None:
                 st.image(str(path), caption=caption)
 
 
+def page_wide_deep() -> None:
+    prediction_tab, experiments_tab = st.tabs(
+        ["Prediksi", "Arsitektur & Hasil Eksperimen"])
+    with prediction_tab:
+        page_predictions("wide_deep")
+    with experiments_tab:
+        page_wide_deep_experiments()
+
+
+def page_wide_deep_experiments() -> None:
+    st.header("Arsitektur Wide & Deep dan Hasil Eksperimen")
+    st.markdown(
+        """
+        **Arsitektur Wide & Deep** terdiri dari dua jalur:
+
+        - **Wide:** `Input -> Linear/Logit`
+        - **Deep:** `Input -> Dense -> BatchNorm -> Aktivasi -> Dropout -> ... -> Dense`
+        - **Gabungan:** `Wide logits + Deep logits -> Sigmoid/Softmax`
+
+        Konfigurasi di bawah ini diuji khusus untuk Wide & Deep melalui
+        5-fold cross-validation. Hasilnya terpisah dari eksperimen MLP.
+        """)
+    summary = load_summary()
+    wd_summary = summary.get("wide_deep", {}) if summary else {}
+    if not wd_summary:
+        st.info("Hasil Wide & Deep belum tersedia. Jalankan `python train.py`.")
+        return
+    for key, result in wd_summary.items():
+        st.subheader(result["label"])
+        cfg = result["best_config"]
+        metrics = result["test_metrics"]
+        cols = st.columns(4)
+        cols[0].metric("Konfigurasi final", cfg["name"])
+        cols[1].metric("Akurasi test", f"{metrics['accuracy']:.1%}")
+        cols[2].metric("F1-score test", f"{metrics['selection_f1']:.3f}")
+        cols[3].metric("ROC-AUC test", f"{metrics['roc_auc']:.3f}")
+        st.write(
+            f"Parameter total **{result['params_total']:,}** "
+            f"(terlatih {result['params_trainable']:,}), epoch terbaik "
+            f"**{result['best_epoch']}**, waktu training "
+            f"**{result['train_time_s']:.1f} detik**.")
+        exp_path = ROOT / "results" / f"experiments_wide_deep_{key}.csv"
+        if exp_path.exists():
+            df = pd.read_csv(exp_path)
+            required_columns = [
+                "stage", "config", "selection_f1_mean", "selection_f1_std",
+                "accuracy_mean", "roc_auc_mean", "hidden_layers", "activation",
+                "optimizer", "learning_rate", "dropout", "batch_size",
+                "params_total", "train_time_s_mean",
+            ]
+            if all(column in df.columns for column in required_columns):
+                show = df[required_columns].copy()
+                show.columns = ["Tahap", "Konfigurasi", "F1 CV", "Std F1",
+                                "Akurasi CV", "ROC-AUC CV", "Units", "Aktivasi",
+                                "Optimizer", "Learning rate", "Dropout",
+                                "Batch size", "Parameter", "Waktu training (s)"]
+                st.dataframe(show.round(4), hide_index=True)
+            else:
+                st.info("Jalankan `python train.py` untuk memperbarui hasil konfigurasi Wide & Deep.")
+        for image, caption in [
+                (f"experiment_f1_wide_deep_{key}.png",
+                 "Perbandingan F1 cross-validation Wide & Deep"),
+                (f"training_curve_wide_deep_{key}.png",
+                 "Kurva loss model Wide & Deep final"),
+                (f"confusion_matrix_wide_deep_{key}.png",
+                 "Confusion matrix Wide & Deep data test")]:
+            path = ROOT / "results" / image
+            if path.exists():
+                st.image(str(path), caption=caption)
+
+
 def page_dataset() -> None:
     st.header("Dataset")
     st.markdown(
@@ -203,8 +330,8 @@ def page_dataset() -> None:
            [kaggle.com/datasets/kukuroo3/body-performance-data](https://www.kaggle.com/datasets/kukuroo3/body-performance-data)
            (13.393 data, kelas performa A-D, lisensi CC0).
         """)
-    for filename, title in [("fitness_dataset.csv", "Fitness Classification"),
-                            ("bodyPerformance.csv", "Body Performance")]:
+    for filename, title in [("fitness_dataset.csv", "Fitness Classification (152023094 - Hafizd Ammar Buana)"),
+                            ("bodyPerformance.csv", "Body Performance (152023095 - Rizki Fauzi)")]:
         path = ROOT / "data" / filename
         if path.exists():
             df = pd.read_csv(path)
@@ -216,17 +343,15 @@ def page_dataset() -> None:
 def main() -> None:
     st.title("🧠 Tugas Besar Jaringan Syaraf Tiruan")
     st.caption("IFB-351 Jaringan Syaraf Tiruan Kelas AA - "
-               "MLP untuk klasifikasi kebugaran dan performa tubuh")
+               "Eksperimen MLP dan Wide & Deep")
     menu = st.sidebar.radio(
         "Menu",
-        ["Prediksi Fitness", "Prediksi Body Performance",
-         "Arsitektur & Hasil Eksperimen", "Dataset"])
-    if menu == "Prediksi Fitness":
-        page_fitness()
-    elif menu == "Prediksi Body Performance":
-        page_body()
-    elif menu == "Arsitektur & Hasil Eksperimen":
+        ["Dataset", "MLP (152023094 - Hafizd Ammar Buana)",
+         "Wide & Deep (152023095 - Rizki Fauzi)"])
+    if menu == "MLP (152023094 - Hafizd Ammar Buana)":
         page_architecture()
+    elif menu == "Wide & Deep (152023095 - Rizki Fauzi)":
+        page_wide_deep()
     else:
         page_dataset()
 

@@ -39,6 +39,9 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 from src.data import (BODY_NUMERIC, FITNESS_NUMERIC, fit_preprocessor,
                       load_body, load_fitness, save_preprocessor, transform)
 from src.mlp import MLPClassifierNP
+from src.wide_deep import (CONFIGS as WIDE_DEEP_CONFIGS, EPOCHS as WIDE_DEEP_EPOCHS,
+                           PATIENCE as WIDE_DEEP_PATIENCE,
+                           WideDeepClassifierNP)
 
 ROOT = Path(__file__).resolve().parent
 SEED = 42
@@ -75,11 +78,12 @@ BASE_CONFIG = {
     "use_batchnorm": True,
     "dropout": True,
     "label_smoothing": 0.0,
+    "architecture": "mlp",
 }
 
 
 def experiment_configs() -> list[dict]:
-    """Daftar konfigurasi eksperimen bertahap (satu faktor berubah)."""
+    """Daftar konfigurasi eksperimen MLP (tanpa Wide & Deep)."""
     configs = []
 
     def add(stage: str, name: str, **overrides):
@@ -106,14 +110,37 @@ def experiment_configs() -> list[dict]:
     return configs
 
 
-def build_model(cfg: dict, spec: dict, input_dim: int, seed: int) -> MLPClassifierNP:
+def wide_deep_experiment_configs() -> list[dict]:
+    """Konfigurasi eksperimen khusus arsitektur Wide & Deep."""
+    return [
+        {
+            **BASE_CONFIG,
+            "architecture": "wide_deep",
+            "hidden_layers": tuple(params["units"]),
+            "activation": params["activation"],
+            "optimizer": params["optimizer"],
+            "learning_rate": params["lr"],
+            "dropout_rates": tuple(params["dropout"] for _ in params["units"]),
+            "batch_size": params["batch"],
+            "max_epochs": WIDE_DEEP_EPOCHS,
+            "patience": WIDE_DEEP_PATIENCE,
+            "stage": "Konfigurasi",
+            "name": name,
+        }
+        for name, params in WIDE_DEEP_CONFIGS.items()
+    ]
+
+
+def build_model(cfg: dict, spec: dict, input_dim: int, seed: int):
     hidden = tuple(cfg["hidden_layers"])
-    if cfg["dropout"]:
+    if "dropout_rates" in cfg:
+        dropout_rates = tuple(cfg["dropout_rates"])
+    elif cfg["dropout"]:
         default = [0.30, 0.20, 0.10, 0.10]
         dropout_rates = tuple(default[: len(hidden)])
     else:
         dropout_rates = tuple(0.0 for _ in hidden)
-    return MLPClassifierNP(
+    model_args = dict(
         input_dim=input_dim,
         hidden_layers=hidden,
         output_dim=spec["output_dim"],
@@ -121,13 +148,17 @@ def build_model(cfg: dict, spec: dict, input_dim: int, seed: int) -> MLPClassifi
         dropout_rates=dropout_rates,
         use_batchnorm=cfg["use_batchnorm"],
         optimizer=cfg["optimizer"],
-        batch_size=spec["batch_size"],
-        max_epochs=spec["max_epochs"],
-        patience=spec["patience"],
+        batch_size=cfg.get("batch_size", spec["batch_size"]),
+        max_epochs=cfg.get("max_epochs", spec["max_epochs"]),
+        patience=cfg.get("patience", spec["patience"]),
         label_smoothing=cfg["label_smoothing"],
         class_weight="balanced",
         seed=seed,
     )
+    if cfg.get("architecture") == "wide_deep":
+        model_args["learning_rate"] = cfg["learning_rate"]
+        return WideDeepClassifierNP(**model_args)
+    return MLPClassifierNP(**model_args)
 
 
 def compute_metrics(y_true: np.ndarray, proba: np.ndarray,
@@ -155,14 +186,17 @@ def compute_metrics(y_true: np.ndarray, proba: np.ndarray,
 
 
 def run_cv_experiments(key: str, spec: dict, X: pd.DataFrame,
-                       y: np.ndarray, train_idx: np.ndarray) -> pd.DataFrame:
+                       y: np.ndarray, train_idx: np.ndarray,
+                       configs: list[dict] | None = None,
+                       family: str = "mlp") -> pd.DataFrame:
+    configs = configs if configs is not None else experiment_configs()
     X_train_full = X.iloc[train_idx]
     y_train_full = y[train_idx]
     splitter = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
     # Checkpoint per konfigurasi: bila proses terputus, konfigurasi yang
     # sudah selesai tidak diulang. Hapus berkas checkpoint untuk
     # menjalankan ulang eksperimen dari awal.
-    checkpoint_path = ROOT / "results" / f"checkpoint_{key}.csv"
+    checkpoint_path = ROOT / "results" / f"checkpoint_{family}_{key}.csv"
     rows = []
     done_configs = set()
     if checkpoint_path.exists():
@@ -173,7 +207,7 @@ def run_cv_experiments(key: str, spec: dict, X: pd.DataFrame,
             print(f"[{key}] Melanjutkan dari checkpoint: "
                   f"{len(done_configs)} konfigurasi sudah selesai.",
                   flush=True)
-    for cfg in experiment_configs():
+    for cfg in configs:
         if cfg["name"] in done_configs:
             continue
         fold_metrics = []
@@ -206,7 +240,14 @@ def run_cv_experiments(key: str, spec: dict, X: pd.DataFrame,
         row = {"dataset": key, "stage": cfg["stage"], "config": cfg["name"],
                "hidden_layers": "-".join(map(str, cfg["hidden_layers"])) or "0",
                "activation": cfg["activation"], "optimizer": cfg["optimizer"],
-               "batchnorm": cfg["use_batchnorm"], "dropout": cfg["dropout"],
+               "batchnorm": cfg["use_batchnorm"],
+               "dropout": (cfg["dropout_rates"][0]
+                           if "dropout_rates" in cfg and cfg["dropout_rates"]
+                           else cfg["dropout"]),
+               "learning_rate": cfg.get("learning_rate", np.nan),
+               "batch_size": cfg.get("batch_size", spec["batch_size"]),
+               "max_epochs": cfg.get("max_epochs", spec["max_epochs"]),
+               "patience": cfg.get("patience", spec["patience"]),
                "label_smoothing": cfg["label_smoothing"],
                "params_total": params_total,
                "params_trainable": params_trainable,
@@ -222,7 +263,7 @@ def run_cv_experiments(key: str, spec: dict, X: pd.DataFrame,
               f"+/- {row['selection_f1_std']:.4f}, "
               f"acc={row['accuracy_mean']:.4f}, "
               f"waktu={row['train_time_s_mean']:.2f}s", flush=True)
-    order = {cfg["name"]: i for i, cfg in enumerate(experiment_configs())}
+    order = {cfg["name"]: i for i, cfg in enumerate(configs)}
     result = pd.DataFrame(rows)
     result["_order"] = result["config"].map(order)
     return result.sort_values("_order").drop(columns="_order") \
@@ -231,7 +272,7 @@ def run_cv_experiments(key: str, spec: dict, X: pd.DataFrame,
 
 def train_final(key: str, spec: dict, X: pd.DataFrame, y: np.ndarray,
                 train_idx: np.ndarray, test_idx: np.ndarray,
-                best_cfg: dict) -> dict:
+                best_cfg: dict, family: str = "mlp") -> dict:
     X_train, y_train = X.iloc[train_idx], y[train_idx]
     X_test, y_test = X.iloc[test_idx], y[test_idx]
     inner_idx, val_idx = train_test_split(
@@ -256,7 +297,8 @@ def train_final(key: str, spec: dict, X: pd.DataFrame, y: np.ndarray,
                           labels=list(range(len(spec["class_names"]))))
     params_total, params_trainable = model.count_params()
     (ROOT / "models").mkdir(exist_ok=True)
-    model.save(ROOT / "models" / f"{key}_mlp.npz")
+    model_filename = f"{key}_mlp.npz" if family == "mlp" else f"{key}_wide_deep.npz"
+    model.save(ROOT / "models" / model_filename)
     save_preprocessor(preprocessor, ROOT / "models" / f"{key}_preprocessor.json")
     result = {
         "dataset": key,
@@ -294,6 +336,8 @@ def save_charts(summary: dict, experiments: dict[str, pd.DataFrame]) -> None:
     results_dir.mkdir(exist_ok=True)
     plt.rcParams.update({"figure.dpi": 150, "font.size": 9})
     for key, result in summary.items():
+        if key not in ("fitness", "body"):
+            continue
         short = {"fitness": "Fitness", "body": "Body Performance"}[key]
         # Kurva loss training/validation model final.
         history = result["history"]
@@ -342,6 +386,55 @@ def save_charts(summary: dict, experiments: dict[str, pd.DataFrame]) -> None:
         fig.tight_layout()
         fig.savefig(results_dir / f"experiment_f1_{key}.png")
         plt.close(fig)
+    wd_experiments = experiments.get("wide_deep", {})
+    for key, result in summary.get("wide_deep", {}).items():
+        short = {"fitness": "Fitness", "body": "Body Performance"}[key]
+        history = result["history"]
+        fig, ax = plt.subplots(figsize=(6.2, 3.6))
+        ax.plot(history["train_loss"], label="Training loss")
+        ax.plot(history["val_loss"], label="Validation loss")
+        ax.axvline(result["best_epoch"] - 1, color="gray", linestyle="--",
+                   label=f"Epoch terbaik ({result['best_epoch']})")
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel("Loss")
+        ax.set_title(f"Kurva loss Wide & Deep - {short}")
+        ax.legend()
+        ax.grid(alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(results_dir / f"training_curve_wide_deep_{key}.png")
+        plt.close(fig)
+
+        cm = np.array(result["confusion_matrix"])
+        fig, ax = plt.subplots(figsize=(4.6, 4.0))
+        image = ax.imshow(cm, cmap="Blues")
+        ax.set_xticks(range(len(result["class_names"])),
+                      result["class_names"], rotation=20, ha="left")
+        ax.set_yticks(range(len(result["class_names"])),
+                      result["class_names"])
+        ax.set_xlabel("Prediksi")
+        ax.set_ylabel("Aktual")
+        ax.set_title(f"Confusion matrix Wide & Deep - {short}")
+        threshold = cm.max() / 2 if cm.max() else 0
+        for i in range(cm.shape[0]):
+            for j in range(cm.shape[1]):
+                ax.text(j, i, str(cm[i, j]), ha="center", va="center",
+                        color="white" if cm[i, j] > threshold else "black")
+        fig.colorbar(image, ax=ax, shrink=0.85)
+        fig.tight_layout()
+        fig.savefig(results_dir / f"confusion_matrix_wide_deep_{key}.png")
+        plt.close(fig)
+
+        df = wd_experiments[key].sort_values("selection_f1_mean")
+        fig, ax = plt.subplots(figsize=(7.0, 4.6))
+        ax.barh(df["config"], df["selection_f1_mean"],
+                xerr=df["selection_f1_std"], color="#3b6ea5",
+                error_kw={"capsize": 3, "elinewidth": 0.8})
+        ax.set_xlabel("F1-score cross-validation Wide & Deep")
+        ax.set_title(f"Perbandingan konfigurasi Wide & Deep - {short}")
+        ax.grid(axis="x", alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(results_dir / f"experiment_f1_wide_deep_{key}.png")
+        plt.close(fig)
 
 
 def main() -> None:
@@ -349,7 +442,12 @@ def main() -> None:
     (ROOT / "models").mkdir(exist_ok=True)
     summary = {}
     experiments = {}
-    configs_by_name = {c["name"]: c for c in experiment_configs()}
+    summary["wide_deep"] = {}
+    experiments["wide_deep"] = {}
+    mlp_configs = experiment_configs()
+    wd_configs = wide_deep_experiment_configs()
+    mlp_by_name = {c["name"]: c for c in mlp_configs}
+    wd_by_name = {c["name"]: c for c in wd_configs}
     for key, spec in DATASETS.items():
         X, y = spec["loader"](spec["path"])
         train_idx, test_idx = train_test_split(
@@ -357,14 +455,15 @@ def main() -> None:
             random_state=SEED)
         print(f"\n=== {spec['label']}: {len(X)} data, {X.shape[1]} fitur, "
               f"train={len(train_idx)}, test={len(test_idx)} ===", flush=True)
-        df = run_cv_experiments(key, spec, X, y, train_idx)
+        df = run_cv_experiments(key, spec, X, y, train_idx,
+                                configs=mlp_configs, family="mlp")
         df.to_csv(ROOT / "results" / f"experiments_{key}.csv", index=False)
         experiments[key] = df
         best_row = df.sort_values(
             ["selection_f1_mean", "roc_auc_mean", "params_total"],
             ascending=[False, False, True]).iloc[0]
-        best_cfg = configs_by_name[best_row["config"]]
-        print(f"[{key}] Konfigurasi terbaik CV: {best_row['config']} "
+        best_cfg = mlp_by_name[best_row["config"]]
+        print(f"[{key}] MLP terbaik CV: {best_row['config']} "
               f"(F1={best_row['selection_f1_mean']:.4f})", flush=True)
         summary[key] = train_final(key, spec, X, y, train_idx, test_idx,
                                    best_cfg)
@@ -384,6 +483,30 @@ def main() -> None:
             "roc_auc_mean": float(main_row["roc_auc_mean"]),
             "params_total": int(main_row["params_total"]),
             "train_time_s_mean": float(main_row["train_time_s_mean"]),
+        }
+
+        wd_df = run_cv_experiments(key, spec, X, y, train_idx,
+                                   configs=wd_configs,
+                                   family="wide_deep_v2")
+        wd_df.to_csv(ROOT / "results" / f"experiments_wide_deep_{key}.csv",
+                     index=False)
+        experiments["wide_deep"][key] = wd_df
+        wd_best_row = wd_df.sort_values(
+            ["selection_f1_mean", "roc_auc_mean", "params_total"],
+            ascending=[False, False, True]).iloc[0]
+        wd_best_cfg = wd_by_name[wd_best_row["config"]]
+        print(f"[{key}] Wide & Deep terbaik CV: "
+              f"{wd_best_row['config']} "
+              f"(F1={wd_best_row['selection_f1_mean']:.4f})", flush=True)
+        summary["wide_deep"][key] = train_final(
+            key, spec, X, y, train_idx, test_idx, wd_best_cfg,
+            family="wide_deep")
+        summary["wide_deep"][key]["best_cv"] = {
+            "config": str(wd_best_row["config"]),
+            "f1_mean": float(wd_best_row["selection_f1_mean"]),
+            "f1_std": float(wd_best_row["selection_f1_std"]),
+            "accuracy_mean": float(wd_best_row["accuracy_mean"]),
+            "roc_auc_mean": float(wd_best_row["roc_auc_mean"]),
         }
     save_charts(summary, experiments)
     (ROOT / "results" / "summary.json").write_text(
